@@ -49,7 +49,17 @@ import com.retro.gba.ui.theme.RetroGBATheme
 import com.retro.gba.ui.theme.TrophyGold
 import com.retro.gba.ui.viewmodel.EmulatorViewModel
 import com.retro.gba.ui.viewmodel.LayoutProfileHelper
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
+
+@Composable
+private fun LiveGbaScreenCanvas(
+    frameFlow: StateFlow<Bitmap?>,
+    modifier: Modifier = Modifier
+) {
+    val frame by frameFlow.collectAsState()
+    GbaScreenCanvas(bitmap = frame, modifier = modifier)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -58,7 +68,6 @@ fun EmulatorScreen(
     onNavigateToAchievements: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val currentFrame by viewModel.currentFrame.collectAsState()
     val currentGame by viewModel.currentGame.collectAsState()
     val recentAchievement by viewModel.recentUnlockedAchievement.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
@@ -115,7 +124,12 @@ fun EmulatorScreen(
     }
 
     EmulatorScreenContent(
-        currentFrame = currentFrame,
+        screenContent = { screenModifier ->
+            LiveGbaScreenCanvas(
+                frameFlow = viewModel.currentFrame,
+                modifier = screenModifier
+            )
+        },
         currentGame = currentGame,
         recentAchievement = recentAchievement,
         isTurbo = isTurbo,
@@ -171,7 +185,6 @@ fun EmulatorScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EmulatorScreenContent(
-    currentFrame: Bitmap?,
     currentGame: GameInfo?,
     recentAchievement: Achievement?,
     isTurbo: Boolean,
@@ -189,6 +202,9 @@ fun EmulatorScreenContent(
     layoutProfiles: List<ControlLayoutProfile>,
     activeLayoutProfile: ControlLayoutProfile,
     isEditingLayout: Boolean,
+    screenContent: @Composable (Modifier) -> Unit = { screenModifier ->
+        GbaScreenCanvas(bitmap = null, modifier = screenModifier)
+    },
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     showMenuSheet: Boolean = false,
     onShowMenuSheetChange: (Boolean) -> Unit = {},
@@ -255,14 +271,17 @@ fun EmulatorScreenContent(
             } else {
                 activeLayoutProfile.portrait
             }
-            val defaultBaselineProfile = LayoutProfileHelper.builtInDefaultFor(activeLayoutProfile.id)
-            val defaultOrientationLayout = if (isLandscape) {
-                defaultBaselineProfile.landscape
-            } else {
-                defaultBaselineProfile.portrait
-            }
 
             if (isEditingLayout) {
+                val defaultBaselineProfile = remember(activeLayoutProfile.id) {
+                    LayoutProfileHelper.builtInDefaultFor(activeLayoutProfile.id)
+                }
+                val defaultOrientationLayout = if (isLandscape) {
+                    defaultBaselineProfile.landscape
+                } else {
+                    defaultBaselineProfile.portrait
+                }
+
                 ControlLayoutEditor(
                     initialConfig = activeOrientationLayout,
                     defaultConfig = defaultOrientationLayout,
@@ -275,26 +294,22 @@ fun EmulatorScreenContent(
                     onSaveLayout = { updated -> onSaveOrientationLayout(isLandscape, updated) },
                     onCancel = onExitLayoutEditor,
                     modifier = Modifier.fillMaxSize(),
-                    screenContent = { screenModifier ->
-                        GbaScreenCanvas(
-                            bitmap = currentFrame,
-                            modifier = screenModifier
-                        )
-                    }
+                    screenContent = screenContent
                 )
             } else {
                 // Posição e escala 1:1 com o ControlLayoutEditor via computeScreenBounds
-                val screenBounds = ControlLayoutPresets.computeScreenBounds(
-                    screenRect = activeOrientationLayout.screenRect,
-                    containerWidth = widthPx,
-                    containerHeight = heightPx
-                )
+                val screenBounds = remember(activeOrientationLayout.screenRect, widthPx, heightPx) {
+                    ControlLayoutPresets.computeScreenBounds(
+                        screenRect = activeOrientationLayout.screenRect,
+                        containerWidth = widthPx,
+                        containerHeight = heightPx
+                    )
+                }
                 val screenWidthDp = with(density) { screenBounds.width.toDp() }
                 val screenHeightDp = with(density) { screenBounds.height.toDp() }
 
-                GbaScreenCanvas(
-                    bitmap = currentFrame,
-                    modifier = Modifier
+                screenContent(
+                    Modifier
                         .offset {
                             IntOffset(
                                 x = screenBounds.left.roundToInt(),
@@ -310,8 +325,8 @@ fun EmulatorScreenContent(
                         layoutConfig = activeOrientationLayout,
                         opacity = controllerOpacity,
                         hapticEnabled = hapticFeedbackEnabled,
+                        inputEnabled = !showMenuSheet && !showAddCheatDialog,
                         onButtonsMaskChanged = onTouchButtonsMaskChanged,
-                        onButtonStateChanged = null,
                         onMenuClick = { onShowMenuSheetChange(true) },
                         onFastForwardToggle = onToggleTurbo,
                         isFastForwardActive = isTurbo,
@@ -1048,7 +1063,6 @@ fun EmulatorScreenPortraitPreview() {
     val profiles = ControlLayoutPresets.builtInProfiles()
     RetroGBATheme {
         EmulatorScreenContent(
-            currentFrame = null,
             currentGame = GameInfo(id = 515L, title = "Pokémon FireRed Version"),
             recentAchievement = null,
             isTurbo = false,
@@ -1076,7 +1090,6 @@ fun EmulatorScreenLandscapePreview() {
     val profiles = ControlLayoutPresets.builtInProfiles()
     RetroGBATheme {
         EmulatorScreenContent(
-            currentFrame = null,
             currentGame = GameInfo(id = 515L, title = "Metroid: Zero Mission"),
             recentAchievement = null,
             isTurbo = true,

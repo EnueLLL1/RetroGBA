@@ -128,16 +128,6 @@ internal object LayoutProfileHelper {
         return updated
     }
 
-    fun resetOrientationLayout(
-        userPrefs: UserPreferences,
-        activeProfileId: String,
-        isLandscape: Boolean
-    ): List<ControlLayoutProfile> {
-        val baseline = builtInDefaultFor(activeProfileId)
-        val defaultOrientation = if (isLandscape) baseline.landscape else baseline.portrait
-        return saveOrientationLayout(userPrefs, activeProfileId, isLandscape, defaultOrientation)
-    }
-
     fun createCustomProfile(
         userPrefs: UserPreferences,
         name: String,
@@ -271,6 +261,7 @@ class EmulatorViewModel internal constructor(
     private val touchButtonsMask = AtomicInteger(0)
     private val gamepadButtonsMask = AtomicInteger(0)
     private val gamepadAxisMask = AtomicInteger(0)
+    private val lastDirectionalSource = AtomicInteger(0) // 1=touch, 2=gamepadButtons, 3=gamepadAxis
 
     private val achievementOverlayChannel = Channel<Achievement>(Channel.BUFFERED)
     internal var lastSaveJob: Job? = null
@@ -394,7 +385,11 @@ class EmulatorViewModel internal constructor(
     }
 
     fun setTouchButtonsMask(mask: Int) {
-        touchButtonsMask.set(mask and GbaInput.ALL_RELEASED)
+        val normalized = mask and GbaInput.ALL_RELEASED
+        touchButtonsMask.set(normalized)
+        if ((normalized and ControlLayoutPresets.DPAD_DIRECTION_MASK) != 0) {
+            lastDirectionalSource.set(1)
+        }
         syncCombinedButtonsMask()
     }
 
@@ -407,22 +402,17 @@ class EmulatorViewModel internal constructor(
                 (current and normalized.inv()) and GbaInput.ALL_RELEASED
             }
         }
+        if (pressed && (normalized and ControlLayoutPresets.DPAD_DIRECTION_MASK) != 0) {
+            lastDirectionalSource.set(2)
+        }
         syncCombinedButtonsMask()
     }
 
     fun onPhysicalAxisEvent(axisMask: Int) {
-        gamepadAxisMask.set(axisMask and GbaInput.ALL_RELEASED)
-        syncCombinedButtonsMask()
-    }
-
-    fun onButtonStateChanged(mask: Int, pressed: Boolean) {
-        val normalized = mask and GbaInput.ALL_RELEASED
-        touchButtonsMask.updateAndGet { current ->
-            if (pressed) {
-                (current or normalized) and GbaInput.ALL_RELEASED
-            } else {
-                (current and normalized.inv()) and GbaInput.ALL_RELEASED
-            }
+        val normalized = axisMask and GbaInput.ALL_RELEASED
+        gamepadAxisMask.set(normalized)
+        if ((normalized and ControlLayoutPresets.DPAD_DIRECTION_MASK) != 0) {
+            lastDirectionalSource.set(3)
         }
         syncCombinedButtonsMask()
     }
@@ -430,6 +420,9 @@ class EmulatorViewModel internal constructor(
     fun clearPhysicalInputs() {
         gamepadButtonsMask.set(0)
         gamepadAxisMask.set(0)
+        if (lastDirectionalSource.get() != 1) {
+            lastDirectionalSource.set(0)
+        }
         syncCombinedButtonsMask()
     }
 
@@ -437,19 +430,49 @@ class EmulatorViewModel internal constructor(
         touchButtonsMask.set(0)
         gamepadButtonsMask.set(0)
         gamepadAxisMask.set(0)
+        lastDirectionalSource.set(0)
         engine.resetAllButtons()
     }
 
     private fun syncCombinedButtonsMask() {
-        val combined = (touchButtonsMask.get() or gamepadButtonsMask.get() or gamepadAxisMask.get()) and
-            GbaInput.ALL_RELEASED
+        val touch = touchButtonsMask.get()
+        val buttons = gamepadButtonsMask.get()
+        val axis = gamepadAxisMask.get()
+        var combined = (touch or buttons or axis) and GbaInput.ALL_RELEASED
+
+        val preferredDir = when (lastDirectionalSource.get()) {
+            1 -> touch
+            2 -> buttons
+            3 -> axis
+            else -> 0
+        }
+
+        // Evita enviar direções opostas simultâneas ao mGBA (que zeraria ambas em io.c)
+        val horizPair = GbaInput.BUTTON_LEFT or GbaInput.BUTTON_RIGHT
+        if ((combined and horizPair) == horizPair) {
+            val prefHoriz = preferredDir and horizPair
+            combined = combined and horizPair.inv()
+            if (prefHoriz != horizPair) {
+                combined = combined or prefHoriz
+            }
+        }
+
+        val vertPair = GbaInput.BUTTON_UP or GbaInput.BUTTON_DOWN
+        if ((combined and vertPair) == vertPair) {
+            val prefVert = preferredDir and vertPair
+            combined = combined and vertPair.inv()
+            if (prefVert != vertPair) {
+                combined = combined or prefVert
+            }
+        }
+
         engine.setButtonsMask(combined)
     }
 
     fun setOverlayModalOpen(open: Boolean) {
         _isOverlayModalOpen.value = open
         if (open) {
-            clearPhysicalInputs()
+            clearAllInputs()
         }
     }
 
@@ -503,14 +526,6 @@ class EmulatorViewModel internal constructor(
         val updated = LayoutProfileHelper.deleteCustomProfile(userPrefs, profileId)
         _layoutProfiles.value = updated
         _activeLayoutProfile.value = LayoutProfileHelper.resolveActiveProfile(updated, userPrefs.activeLayoutProfileId)
-    }
-
-    fun resetCurrentOrientationLayout(isLandscape: Boolean) {
-        val activeId = _activeLayoutProfile.value.id
-        val updated = LayoutProfileHelper.resetOrientationLayout(userPrefs, activeId, isLandscape)
-        _layoutProfiles.value = updated
-        _activeLayoutProfile.value = LayoutProfileHelper.resolveActiveProfile(updated, userPrefs.activeLayoutProfileId)
-        _statusMessage.value = "Layout restaurado para o padrão."
     }
 
     fun setEcoMode(enabled: Boolean) {

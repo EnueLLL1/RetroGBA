@@ -53,7 +53,7 @@ class NativeGbaEngine(
     private var emulationExecutor: ExecutorService? = null
 
     @Volatile private var speedMultiplier: Float = 1.0f
-    private val currentButtons = AtomicInteger(GbaInput.ALL_RELEASED)
+    private val currentButtonsActiveHigh = AtomicInteger(GbaInput.ALL_RELEASED_ACTIVE_HIGH)
 
     // Double buffering de bitmaps para evitar novas alocações e garantir recomposição reativa no Compose
     private val frameBuffers: Array<Bitmap?> = arrayOfNulls(2)
@@ -104,8 +104,8 @@ class NativeGbaEngine(
         val loaded = nativeLoadRom(romBytes, romBytes.size)
         if (!loaded) return false
 
-        currentButtons.set(GbaInput.ALL_RELEASED)
-        nativeSetButtons(GbaInput.ALL_RELEASED)
+        currentButtonsActiveHigh.set(GbaInput.ALL_RELEASED_ACTIVE_HIGH)
+        nativeSetButtons(GbaInput.ALL_RELEASED_ACTIVE_HIGH)
 
         saveBytes?.let {
             if (it.isNotEmpty()) {
@@ -277,7 +277,7 @@ class NativeGbaEngine(
         audioPlayer = null
         directVideoBuffer = null
         activeAchievementsMap.clear()
-        currentButtons.set(GbaInput.ALL_RELEASED)
+        currentButtonsActiveHigh.set(GbaInput.ALL_RELEASED_ACTIVE_HIGH)
 
         if (isNativeLibLoaded) {
             nativeDestroy()
@@ -285,11 +285,12 @@ class NativeGbaEngine(
     }
 
     override fun setButtonPressed(buttonMask: Int, pressed: Boolean) {
-        val updated = currentButtons.updateAndGet { current ->
+        val normalized = buttonMask and GbaInput.ALL_RELEASED
+        val updated = currentButtonsActiveHigh.updateAndGet { current ->
             if (pressed) {
-                GbaInput.pressActiveLow(current, buttonMask)
+                (current or normalized) and GbaInput.ALL_RELEASED
             } else {
-                GbaInput.releaseActiveLow(current, buttonMask)
+                (current and normalized.inv()) and GbaInput.ALL_RELEASED
             }
         }
         if (isNativeLibLoaded) {
@@ -298,10 +299,10 @@ class NativeGbaEngine(
     }
 
     override fun setButtonsMask(activeHighMask: Int) {
-        val activeLow = GbaInput.toActiveLowMask(activeHighMask)
-        currentButtons.set(activeLow)
+        val activeHigh = activeHighMask and GbaInput.ALL_RELEASED
+        currentButtonsActiveHigh.set(activeHigh)
         if (isNativeLibLoaded) {
-            nativeSetButtons(activeLow)
+            nativeSetButtons(activeHigh)
         }
     }
 
@@ -316,7 +317,7 @@ class NativeGbaEngine(
         return nativeGetRichPresence() ?: ""
     }
 
-    internal fun getCurrentButtonsActiveLow(): Int = currentButtons.get()
+    internal fun getCurrentButtonsActiveHigh(): Int = currentButtonsActiveHigh.get()
 
     override fun setSpeedMultiplier(multiplier: Float) {
         speedMultiplier = multiplier

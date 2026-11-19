@@ -119,6 +119,219 @@ data class ScreenBoundsPx(
     val height: Float
 )
 
+data class ResolvedControl(
+    val placement: ControlPlacement,
+    val cx: Float,
+    val cy: Float,
+    val width: Float,
+    val height: Float,
+    val visualRadius: Float,
+    val hitRadius: Float,
+    val halfHitW: Float,
+    val halfHitH: Float
+)
+
+data class PreparedControlLayout(
+    val containerWidth: Float,
+    val containerHeight: Float,
+    val controls: List<ResolvedControl>,
+    val dpad: ResolvedControl?,
+    val buttonA: ResolvedControl?,
+    val buttonB: ResolvedControl?,
+    val abBridgeEnabled: Boolean,
+    val abx: Float,
+    val aby: Float,
+    val abLenSq: Float,
+    val abBridgeWidth: Float
+)
+
+data class TrackedPointer(
+    val id: Long,
+    val x: Float,
+    val y: Float,
+    val isNewlyDown: Boolean
+)
+
+class ControlTouchTracker {
+    private var dpadPointerId: Long? = null
+    private var lastDpadDirectionMask: Int = 0
+    private val specialPointerIds = HashMap<Long, VirtualControlType>()
+
+    fun reset() {
+        dpadPointerId = null
+        lastDpadDirectionMask = 0
+        specialPointerIds.clear()
+    }
+
+    fun evaluate(
+        pointers: List<TrackedPointer>,
+        prepared: PreparedControlLayout
+    ): TouchEvaluationResult {
+        if (pointers.isEmpty() || prepared.controls.isEmpty() ||
+            prepared.containerWidth <= 0f || prepared.containerHeight <= 0f
+        ) {
+            reset()
+            return TouchEvaluationResult(activeHighGbaMask = 0, activeControlIds = emptySet())
+        }
+
+        val dpad = prepared.dpad
+        val latchedDpadId = dpadPointerId
+        if (dpad == null || (latchedDpadId != null && pointers.none { it.id == latchedDpadId })) {
+            dpadPointerId = null
+            lastDpadDirectionMask = 0
+        }
+        if (specialPointerIds.isNotEmpty()) {
+            val iter = specialPointerIds.keys.iterator()
+            while (iter.hasNext()) {
+                val id = iter.next()
+                if (pointers.none { it.id == id }) {
+                    iter.remove()
+                }
+            }
+        }
+
+        var activeMask = 0
+        val activeIds = HashSet<String>(4)
+        var menuTriggered = false
+        var fastForwardTriggered = false
+        var quickSaveTriggered = false
+        var quickLoadTriggered = false
+
+        for (i in 0 until pointers.size) {
+            val p = pointers[i]
+            val px = p.x
+            val py = p.y
+            if (px.isNaN() || py.isNaN()) continue
+
+            // Ponteiro preso a um botão especial não dispara controles de jogo enquanto segura
+            val existingSpecial = specialPointerIds[p.id]
+            if (existingSpecial != null) {
+                for (j in 0 until prepared.controls.size) {
+                    val c = prepared.controls[j]
+                    if (c.placement.type == existingSpecial) {
+                        activeIds.add(c.placement.id)
+                        break
+                    }
+                }
+                when (existingSpecial) {
+                    VirtualControlType.BUTTON_MENU -> menuTriggered = true
+                    VirtualControlType.BUTTON_FAST_FORWARD -> fastForwardTriggered = true
+                    VirtualControlType.QUICK_SAVE -> quickSaveTriggered = true
+                    VirtualControlType.QUICK_LOAD -> quickLoadTriggered = true
+                    else -> {}
+                }
+                continue
+            }
+
+            // Ponteiro preso ao D-Pad continua controlando ângulo a qualquer distância até soltar
+            if (dpad != null && dpadPointerId == p.id) {
+                activeIds.add(dpad.placement.id)
+                val dir = ControlLayoutPresets.evaluateDPadDirection(
+                    dx = px - dpad.cx,
+                    dy = py - dpad.cy,
+                    radius = dpad.visualRadius,
+                    previousDirectionMask = lastDpadDirectionMask
+                )
+                lastDpadDirectionMask = dir
+                activeMask = activeMask or dir
+                continue
+            }
+
+            if (dpad != null && dpadPointerId == null &&
+                hypot(px - dpad.cx, py - dpad.cy) <= dpad.hitRadius
+            ) {
+                dpadPointerId = p.id
+                activeIds.add(dpad.placement.id)
+                val dir = ControlLayoutPresets.evaluateDPadDirection(
+                    dx = px - dpad.cx,
+                    dy = py - dpad.cy,
+                    radius = dpad.visualRadius,
+                    previousDirectionMask = 0
+                )
+                lastDpadDirectionMask = dir
+                activeMask = activeMask or dir
+                continue
+            }
+
+            // Ações especiais só disparam em toque novo direto no botão, nunca por arraste
+            if (p.isNewlyDown) {
+                var hitSpecial = false
+                for (j in 0 until prepared.controls.size) {
+                    val c = prepared.controls[j]
+                    if (!c.placement.type.isSpecialAction) continue
+                    if (abs(px - c.cx) <= c.halfHitW && abs(py - c.cy) <= c.halfHitH) {
+                        specialPointerIds[p.id] = c.placement.type
+                        activeIds.add(c.placement.id)
+                        when (c.placement.type) {
+                            VirtualControlType.BUTTON_MENU -> menuTriggered = true
+                            VirtualControlType.BUTTON_FAST_FORWARD -> fastForwardTriggered = true
+                            VirtualControlType.QUICK_SAVE -> quickSaveTriggered = true
+                            VirtualControlType.QUICK_LOAD -> quickLoadTriggered = true
+                            else -> {}
+                        }
+                        hitSpecial = true
+                        break
+                    }
+                }
+                if (hitSpecial) continue
+            }
+
+            for (j in 0 until prepared.controls.size) {
+                val c = prepared.controls[j]
+                val type = c.placement.type
+                if (type == VirtualControlType.DPAD || type.isSpecialAction) continue
+
+                val isHit = when (type) {
+                    VirtualControlType.BUTTON_A,
+                    VirtualControlType.BUTTON_B -> hypot(px - c.cx, py - c.cy) <= c.hitRadius
+                    else -> abs(px - c.cx) <= c.halfHitW && abs(py - c.cy) <= c.halfHitH
+                }
+                if (isHit) {
+                    activeIds.add(c.placement.id)
+                    activeMask = activeMask or type.gbaButtonMask
+                }
+            }
+
+            // Região intermediária deslizável B <-> A com zona central A+B (estilo My Boy!)
+            if (prepared.abBridgeEnabled && prepared.buttonA != null && prepared.buttonB != null) {
+                val bx = prepared.buttonB.cx
+                val by = prepared.buttonB.cy
+                val t = ((px - bx) * prepared.abx + (py - by) * prepared.aby) / prepared.abLenSq
+                if (t in 0f..1f) {
+                    val projX = bx + t * prepared.abx
+                    val projY = by + t * prepared.aby
+                    if (hypot(px - projX, py - projY) <= prepared.abBridgeWidth) {
+                        when {
+                            t <= 0.42f -> {
+                                activeIds.add(prepared.buttonB.placement.id)
+                                activeMask = activeMask or GbaInput.BUTTON_B
+                            }
+                            t >= 0.58f -> {
+                                activeIds.add(prepared.buttonA.placement.id)
+                                activeMask = activeMask or GbaInput.BUTTON_A
+                            }
+                            else -> {
+                                activeIds.add(prepared.buttonB.placement.id)
+                                activeIds.add(prepared.buttonA.placement.id)
+                                activeMask = activeMask or GbaInput.BUTTON_A or GbaInput.BUTTON_B
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return TouchEvaluationResult(
+            activeHighGbaMask = activeMask,
+            activeControlIds = activeIds,
+            menuTriggered = menuTriggered,
+            fastForwardTriggered = fastForwardTriggered,
+            quickSaveTriggered = quickSaveTriggered,
+            quickLoadTriggered = quickLoadTriggered
+        )
+    }
+}
+
 private fun sanitizeFloat(value: Float, fallback: Float): Float =
     if (value.isNaN()) fallback else value
 
@@ -127,9 +340,15 @@ object ControlLayoutPresets {
     const val MAX_COORD = 0.96f
     const val MIN_SCALE = 0.5f
     const val MAX_SCALE = 2.2f
+    const val DPAD_DIRECTION_MASK =
+        GbaInput.BUTTON_UP or GbaInput.BUTTON_DOWN or GbaInput.BUTTON_LEFT or GbaInput.BUTTON_RIGHT
 
     private const val DPAD_DEADZONE_RATIO = 0.18f
+    private const val DPAD_ACTIVE_DEADZONE_RATIO = 0.10f
     private const val TAN_22_5_DEG = 0.41421356f
+    // ~3.5° de histerese nas divisas 22.5° / 67.5° evita trepidação cardinal <-> diagonal
+    private const val TAN_ENTER_DIAG = 0.4877326f
+    private const val TAN_EXIT_DIAG = 0.3443276f
     private const val GBA_ASPECT_RATIO = 1.5f
 
     private val gson = Gson()
@@ -339,7 +558,8 @@ object ControlLayoutPresets {
         return when (type) {
             VirtualControlType.DPAD -> {
                 val diameter = minSide * 0.31f * safeScale
-                val hitDiameter = diameter * 1.25f
+                // 1.45x > sqrt(2) garante captura mesmo em toques nos cantos diagonais do D-Pad
+                val hitDiameter = diameter * 1.45f
                 ControlBoundsSize(diameter, diameter, hitDiameter, hitDiameter)
             }
             VirtualControlType.BUTTON_A,
@@ -420,24 +640,131 @@ object ControlLayoutPresets {
         )
     }
 
-    fun evaluateDPadDirection(dx: Float, dy: Float, radius: Float): Int {
+    fun evaluateDPadDirection(
+        dx: Float,
+        dy: Float,
+        radius: Float,
+        previousDirectionMask: Int = 0
+    ): Int {
         if (radius <= 0f || dx.isNaN() || dy.isNaN() || radius.isNaN()) return 0
+        val prevDir = previousDirectionMask and DPAD_DIRECTION_MASK
+        val deadzoneRatio = if (prevDir != 0) DPAD_ACTIVE_DEADZONE_RATIO else DPAD_DEADZONE_RATIO
         val distance = hypot(dx, dy)
-        if (distance < radius * DPAD_DEADZONE_RATIO) return 0
+        if (distance < radius * deadzoneRatio) return 0
 
         val absX = abs(dx)
         val absY = abs(dy)
 
-        if (absY <= absX * TAN_22_5_DEG) {
+        val wasHorizontal = (prevDir and (GbaInput.BUTTON_LEFT or GbaInput.BUTTON_RIGHT)) != 0
+        val wasVertical = (prevDir and (GbaInput.BUTTON_UP or GbaInput.BUTTON_DOWN)) != 0
+        val wasDiagonal = wasHorizontal && wasVertical
+        val wasPureHorizontal = wasHorizontal && !wasVertical
+        val wasPureVertical = wasVertical && !wasHorizontal
+
+        val hThreshold = when {
+            wasPureHorizontal -> TAN_ENTER_DIAG
+            wasDiagonal -> TAN_EXIT_DIAG
+            else -> TAN_22_5_DEG
+        }
+        val vThreshold = when {
+            wasPureVertical -> TAN_ENTER_DIAG
+            wasDiagonal -> TAN_EXIT_DIAG
+            else -> TAN_22_5_DEG
+        }
+
+        if (absY <= absX * hThreshold) {
             return if (dx > 0f) GbaInput.BUTTON_RIGHT else GbaInput.BUTTON_LEFT
         }
-        if (absX <= absY * TAN_22_5_DEG) {
+        if (absX <= absY * vThreshold) {
             return if (dy > 0f) GbaInput.BUTTON_DOWN else GbaInput.BUTTON_UP
         }
 
         val horizontal = if (dx > 0f) GbaInput.BUTTON_RIGHT else GbaInput.BUTTON_LEFT
         val vertical = if (dy > 0f) GbaInput.BUTTON_DOWN else GbaInput.BUTTON_UP
         return horizontal or vertical
+    }
+
+    fun prepareLayout(
+        layout: OrientationLayoutConfig,
+        containerWidth: Float,
+        containerHeight: Float
+    ): PreparedControlLayout {
+        if (containerWidth <= 0f || containerHeight <= 0f) {
+            return PreparedControlLayout(
+                containerWidth = containerWidth,
+                containerHeight = containerHeight,
+                controls = emptyList(),
+                dpad = null,
+                buttonA = null,
+                buttonB = null,
+                abBridgeEnabled = false,
+                abx = 0f,
+                aby = 0f,
+                abLenSq = 0f,
+                abBridgeWidth = 0f
+            )
+        }
+
+        val resolved = ArrayList<ResolvedControl>(layout.controls.size)
+        var dpad: ResolvedControl? = null
+        var buttonA: ResolvedControl? = null
+        var buttonB: ResolvedControl? = null
+
+        for (raw in layout.controls) {
+            if (!raw.visible) continue
+            val placement = raw.clamped()
+            val size = computeControlSize(placement.type, placement.scale, containerWidth, containerHeight)
+            val entry = ResolvedControl(
+                placement = placement,
+                cx = placement.centerX * containerWidth,
+                cy = placement.centerY * containerHeight,
+                width = size.width,
+                height = size.height,
+                visualRadius = size.width * 0.5f,
+                hitRadius = size.hitWidth * 0.5f,
+                halfHitW = size.hitWidth * 0.5f,
+                halfHitH = size.hitHeight * 0.5f
+            )
+            resolved.add(entry)
+            when (placement.type) {
+                VirtualControlType.DPAD -> if (dpad == null) dpad = entry
+                VirtualControlType.BUTTON_A -> if (buttonA == null) buttonA = entry
+                VirtualControlType.BUTTON_B -> if (buttonB == null) buttonB = entry
+                else -> {}
+            }
+        }
+
+        var abBridgeEnabled = false
+        var abx = 0f
+        var aby = 0f
+        var abLenSq = 0f
+        var abBridgeWidth = 0f
+        if (buttonA != null && buttonB != null) {
+            abx = buttonA.cx - buttonB.cx
+            aby = buttonA.cy - buttonB.cy
+            abLenSq = abx * abx + aby * aby
+            if (abLenSq > 1f) {
+                val lenAB = hypot(abx, aby)
+                if (lenAB <= (buttonA.hitRadius + buttonB.hitRadius) * 2.2f) {
+                    abBridgeEnabled = true
+                    abBridgeWidth = maxOf(buttonA.hitRadius, buttonB.hitRadius) * 0.95f
+                }
+            }
+        }
+
+        return PreparedControlLayout(
+            containerWidth = containerWidth,
+            containerHeight = containerHeight,
+            controls = resolved,
+            dpad = dpad,
+            buttonA = buttonA,
+            buttonB = buttonB,
+            abBridgeEnabled = abBridgeEnabled,
+            abx = abx,
+            aby = aby,
+            abLenSq = abLenSq,
+            abBridgeWidth = abBridgeWidth
+        )
     }
 
     fun evaluateTouchPoints(
@@ -449,122 +776,10 @@ object ControlLayoutPresets {
         if (pointers.isEmpty() || containerWidth <= 0f || containerHeight <= 0f) {
             return TouchEvaluationResult(activeHighGbaMask = 0, activeControlIds = emptySet())
         }
-
-        val visibleControls = layout.controls.asSequence().filter { it.visible }.map { it.clamped() }.toList()
-        if (visibleControls.isEmpty()) {
-            return TouchEvaluationResult(activeHighGbaMask = 0, activeControlIds = emptySet())
+        val prepared = prepareLayout(layout, containerWidth, containerHeight)
+        val tracked = pointers.mapIndexed { idx, (px, py) ->
+            TrackedPointer(id = idx.toLong(), x = px, y = py, isNewlyDown = true)
         }
-
-        var activeMask = 0
-        val activeIds = mutableSetOf<String>()
-        var menuTriggered = false
-        var fastForwardTriggered = false
-        var quickSaveTriggered = false
-        var quickLoadTriggered = false
-
-        val buttonA = visibleControls.firstOrNull { it.type == VirtualControlType.BUTTON_A }
-        val buttonB = visibleControls.firstOrNull { it.type == VirtualControlType.BUTTON_B }
-
-        for ((px, py) in pointers) {
-            if (px.isNaN() || py.isNaN()) continue
-
-            for (placement in visibleControls) {
-                val cx = placement.centerX * containerWidth
-                val cy = placement.centerY * containerHeight
-                val size = computeControlSize(placement.type, placement.scale, containerWidth, containerHeight)
-
-                when (placement.type) {
-                    VirtualControlType.DPAD -> {
-                        val visualRadius = size.width * 0.5f
-                        val hitRadius = size.hitWidth * 0.5f
-                        val dx = px - cx
-                        val dy = py - cy
-                        if (hypot(dx, dy) <= hitRadius) {
-                            activeIds.add(placement.id)
-                            activeMask = activeMask or evaluateDPadDirection(dx, dy, visualRadius)
-                        }
-                    }
-
-                    VirtualControlType.BUTTON_A,
-                    VirtualControlType.BUTTON_B -> {
-                        val hitRadius = size.hitWidth * 0.5f
-                        if (hypot(px - cx, py - cy) <= hitRadius) {
-                            activeIds.add(placement.id)
-                            activeMask = activeMask or placement.type.gbaButtonMask
-                        }
-                    }
-
-                    else -> {
-                        val halfHitW = size.hitWidth * 0.5f
-                        val halfHitH = size.hitHeight * 0.5f
-                        if (abs(px - cx) <= halfHitW && abs(py - cy) <= halfHitH) {
-                            activeIds.add(placement.id)
-                            if (placement.type.isSpecialAction) {
-                                when (placement.type) {
-                                    VirtualControlType.BUTTON_MENU -> menuTriggered = true
-                                    VirtualControlType.BUTTON_FAST_FORWARD -> fastForwardTriggered = true
-                                    VirtualControlType.QUICK_SAVE -> quickSaveTriggered = true
-                                    VirtualControlType.QUICK_LOAD -> quickLoadTriggered = true
-                                    else -> {}
-                                }
-                            } else {
-                                activeMask = activeMask or placement.type.gbaButtonMask
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Região intermediária deslizável B <-> A com zona central A+B (estilo My Boy!)
-            if (buttonA != null && buttonB != null) {
-                val bx = buttonB.centerX * containerWidth
-                val by = buttonB.centerY * containerHeight
-                val ax = buttonA.centerX * containerWidth
-                val ay = buttonA.centerY * containerHeight
-                val abx = ax - bx
-                val aby = ay - by
-                val lenSq = abx * abx + aby * aby
-                if (lenSq > 1f) {
-                    val lenAB = hypot(abx, aby)
-                    val hitRadiusB = computeControlSize(buttonB.type, buttonB.scale, containerWidth, containerHeight).hitWidth * 0.5f
-                    val hitRadiusA = computeControlSize(buttonA.type, buttonA.scale, containerWidth, containerHeight).hitWidth * 0.5f
-                    if (lenAB <= (hitRadiusA + hitRadiusB) * 2.2f) {
-                        val t = ((px - bx) * abx + (py - by) * aby) / lenSq
-                        if (t in 0f..1f) {
-                            val projX = bx + t * abx
-                            val projY = by + t * aby
-                            val perpDist = hypot(px - projX, py - projY)
-                            val bridgeWidth = maxOf(hitRadiusA, hitRadiusB) * 0.95f
-                            if (perpDist <= bridgeWidth) {
-                                when {
-                                    t <= 0.42f -> {
-                                        activeIds.add(buttonB.id)
-                                        activeMask = activeMask or GbaInput.BUTTON_B
-                                    }
-                                    t >= 0.58f -> {
-                                        activeIds.add(buttonA.id)
-                                        activeMask = activeMask or GbaInput.BUTTON_A
-                                    }
-                                    else -> {
-                                        activeIds.add(buttonB.id)
-                                        activeIds.add(buttonA.id)
-                                        activeMask = activeMask or GbaInput.BUTTON_A or GbaInput.BUTTON_B
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return TouchEvaluationResult(
-            activeHighGbaMask = activeMask,
-            activeControlIds = activeIds,
-            menuTriggered = menuTriggered,
-            fastForwardTriggered = fastForwardTriggered,
-            quickSaveTriggered = quickSaveTriggered,
-            quickLoadTriggered = quickLoadTriggered
-        )
+        return ControlTouchTracker().evaluate(tracked, prepared)
     }
 }

@@ -116,11 +116,21 @@ class GbaEngineTest {
 
         nativeEngine.setButtonsMask(GbaInput.BUTTON_A or GbaInput.BUTTON_R)
         assertEquals(
-            GbaInput.toActiveLowMask(GbaInput.BUTTON_A or GbaInput.BUTTON_R),
-            nativeEngine.getCurrentButtonsActiveLow()
+            GbaInput.BUTTON_A or GbaInput.BUTTON_R,
+            nativeEngine.getCurrentButtonsActiveHigh()
+        )
+        nativeEngine.setButtonPressed(GbaInput.BUTTON_UP, true)
+        assertEquals(
+            GbaInput.BUTTON_A or GbaInput.BUTTON_R or GbaInput.BUTTON_UP,
+            nativeEngine.getCurrentButtonsActiveHigh()
+        )
+        nativeEngine.setButtonPressed(GbaInput.BUTTON_A, false)
+        assertEquals(
+            GbaInput.BUTTON_R or GbaInput.BUTTON_UP,
+            nativeEngine.getCurrentButtonsActiveHigh()
         )
         nativeEngine.resetAllButtons()
-        assertEquals(GbaInput.ALL_RELEASED, nativeEngine.getCurrentButtonsActiveLow())
+        assertEquals(GbaInput.ALL_RELEASED_ACTIVE_HIGH, nativeEngine.getCurrentButtonsActiveHigh())
 
         nativeEngine.activateRichPresence("Display:\nPlaying")
         assertEquals("", nativeEngine.getRichPresence())

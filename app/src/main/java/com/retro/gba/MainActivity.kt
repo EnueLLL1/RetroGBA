@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.*
 import com.retro.gba.emulator.GbaInput
+import com.retro.gba.model.ControlLayoutPresets
 import com.retro.gba.ui.screens.AchievementsScreen
 import com.retro.gba.ui.screens.EmulatorScreen
 import com.retro.gba.ui.screens.LibraryScreen
@@ -31,6 +32,7 @@ import com.retro.gba.ui.theme.RetroGBATheme
 import com.retro.gba.ui.viewmodel.EmulatorViewModel
 import com.retro.gba.ui.viewmodel.ProfileViewModel
 import kotlin.math.abs
+import kotlin.math.hypot
 
 sealed class Screen(val route: String, val title: String, val icon: ImageVector) {
     object Library : Screen("library", "Biblioteca", Icons.Default.Folder)
@@ -46,9 +48,11 @@ class MainActivity : ComponentActivity() {
 
     @Volatile
     private var isEmulatorRouteActive: Boolean = false
+    private var lastPhysicalAxisMask: Int = 0
 
     companion object {
-        private const val ANALOG_DEADZONE = 0.35f
+        private const val ANALOG_DEADZONE = 0.30f
+        private const val ANALOG_ACTIVE_DEADZONE = 0.22f
         private const val HAT_DEADZONE = 0.5f
 
         internal fun mapKeyCodeToGbaButton(keyCode: Int): Int? = when (keyCode) {
@@ -68,6 +72,35 @@ class MainActivity : ComponentActivity() {
             KeyEvent.KEYCODE_DPAD_RIGHT -> GbaInput.BUTTON_RIGHT
             else -> null
         }
+
+        internal fun extractAxisButtonsMask(
+            hatX: Float,
+            hatY: Float,
+            axisX: Float,
+            axisY: Float,
+            previousDirectionMask: Int = 0
+        ): Int {
+            if (abs(hatX) > HAT_DEADZONE || abs(hatY) > HAT_DEADZONE) {
+                var mask = 0
+                if (hatX < -HAT_DEADZONE) mask = mask or GbaInput.BUTTON_LEFT
+                else if (hatX > HAT_DEADZONE) mask = mask or GbaInput.BUTTON_RIGHT
+
+                if (hatY < -HAT_DEADZONE) mask = mask or GbaInput.BUTTON_UP
+                else if (hatY > HAT_DEADZONE) mask = mask or GbaInput.BUTTON_DOWN
+                return mask
+            }
+
+            val prevDir = previousDirectionMask and ControlLayoutPresets.DPAD_DIRECTION_MASK
+            val deadzone = if (prevDir != 0) ANALOG_ACTIVE_DEADZONE else ANALOG_DEADZONE
+            if (hypot(axisX, axisY) < deadzone) return 0
+
+            return ControlLayoutPresets.evaluateDPadDirection(
+                dx = axisX,
+                dy = axisY,
+                radius = 1f,
+                previousDirectionMask = prevDir
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,6 +117,7 @@ class MainActivity : ComponentActivity() {
                     val onEmulator = currentRoute == Screen.Emulator.route
                     isEmulatorRouteActive = onEmulator
                     if (!onEmulator) {
+                        lastPhysicalAxisMask = 0
                         emulatorViewModel.clearPhysicalInputs()
                     }
                 }
@@ -205,6 +239,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        lastPhysicalAxisMask = 0
         emulatorViewModel.clearPhysicalInputs()
     }
 
@@ -234,18 +269,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (!shouldHandlePhysicalGameInput()) {
-            return super.onGenericMotionEvent(event)
+            lastPhysicalAxisMask = 0
+            return super.dispatchGenericMotionEvent(event)
         }
         val isGamepadOrJoystick =
             (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
                 (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
         if (!isGamepadOrJoystick || event.action != MotionEvent.ACTION_MOVE) {
-            return super.onGenericMotionEvent(event)
+            return super.dispatchGenericMotionEvent(event)
         }
 
-        val axisMask = extractAxisButtonsMask(event)
+        val axisMask = extractAxisButtonsMask(
+            hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X),
+            hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y),
+            axisX = event.getAxisValue(MotionEvent.AXIS_X),
+            axisY = event.getAxisValue(MotionEvent.AXIS_Y),
+            previousDirectionMask = lastPhysicalAxisMask
+        )
+        lastPhysicalAxisMask = axisMask
         emulatorViewModel.onPhysicalAxisEvent(axisMask)
         return true
     }
@@ -255,33 +298,6 @@ class MainActivity : ComponentActivity() {
             !emulatorViewModel.isEditingLayout.value &&
             !emulatorViewModel.isOverlayModalOpen.value &&
             currentFocus !is android.widget.EditText
-    }
-
-    private fun extractAxisButtonsMask(event: MotionEvent): Int {
-        val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
-        val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-        val axisX = event.getAxisValue(MotionEvent.AXIS_X)
-        val axisY = event.getAxisValue(MotionEvent.AXIS_Y)
-
-        val effectiveX = when {
-            abs(hatX) > HAT_DEADZONE -> hatX
-            abs(axisX) > ANALOG_DEADZONE -> axisX
-            else -> 0f
-        }
-        val effectiveY = when {
-            abs(hatY) > HAT_DEADZONE -> hatY
-            abs(axisY) > ANALOG_DEADZONE -> axisY
-            else -> 0f
-        }
-
-        var mask = 0
-        if (effectiveX < 0f) mask = mask or GbaInput.BUTTON_LEFT
-        else if (effectiveX > 0f) mask = mask or GbaInput.BUTTON_RIGHT
-
-        if (effectiveY < 0f) mask = mask or GbaInput.BUTTON_UP
-        else if (effectiveY > 0f) mask = mask or GbaInput.BUTTON_DOWN
-
-        return mask
     }
 }
 

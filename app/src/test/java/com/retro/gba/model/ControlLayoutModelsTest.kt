@@ -93,6 +93,180 @@ class ControlLayoutModelsTest {
     }
 
     @Test
+    fun evaluateDPadDirectionAppliesHysteresisAndActiveDeadzone() {
+        val r = 100f
+
+        // Fresh touch inside 18% deadzone returns 0, while active drag stays responsive down to 10%
+        assertEquals(0, ControlLayoutPresets.evaluateDPadDirection(13f, 0f, r, previousDirectionMask = 0))
+        assertEquals(
+            GbaInput.BUTTON_RIGHT,
+            ControlLayoutPresets.evaluateDPadDirection(13f, 0f, r, previousDirectionMask = GbaInput.BUTTON_RIGHT)
+        )
+        assertEquals(
+            0,
+            ControlLayoutPresets.evaluateDPadDirection(9f, 0f, r, previousDirectionMask = GbaInput.BUTTON_RIGHT)
+        )
+
+        // From pure RIGHT, small jitter past 22.5° (~23.7°, dy/dx = 0.44) must NOT chatter into diagonal
+        assertEquals(
+            GbaInput.BUTTON_RIGHT,
+            ControlLayoutPresets.evaluateDPadDirection(100f, 44f, r, previousDirectionMask = GbaInput.BUTTON_RIGHT)
+        )
+        // Pushing intentionally past 26° (~27.5°, dy/dx = 0.52) enters diagonal cleanly
+        assertEquals(
+            GbaInput.BUTTON_RIGHT or GbaInput.BUTTON_DOWN,
+            ControlLayoutPresets.evaluateDPadDirection(100f, 52f, r, previousDirectionMask = GbaInput.BUTTON_RIGHT)
+        )
+
+        // From diagonal RIGHT|DOWN, small jitter back across 22.5° (~21.3°, dy/dx = 0.39) stays diagonal
+        assertEquals(
+            GbaInput.BUTTON_RIGHT or GbaInput.BUTTON_DOWN,
+            ControlLayoutPresets.evaluateDPadDirection(
+                100f,
+                39f,
+                r,
+                previousDirectionMask = GbaInput.BUTTON_RIGHT or GbaInput.BUTTON_DOWN
+            )
+        )
+        // Pulling intentionally below 19° (~16.7°, dy/dx = 0.30) exits cleanly to pure RIGHT
+        assertEquals(
+            GbaInput.BUTTON_RIGHT,
+            ControlLayoutPresets.evaluateDPadDirection(
+                100f,
+                30f,
+                r,
+                previousDirectionMask = GbaInput.BUTTON_RIGHT or GbaInput.BUTTON_DOWN
+            )
+        )
+    }
+
+    @Test
+    fun evaluateTouchPointsCoversDiagonalVisualCornerOfDpad() {
+        val width = 1080f
+        val height = 2400f
+        val layout = ControlLayoutPresets.defaultProfile().portrait
+        val dpad = layout.controls.first { it.type == VirtualControlType.DPAD }
+        val cx = dpad.centerX * width
+        val cy = dpad.centerY * height
+
+        // visualRadius = 167.4px; (+150, -150) is still 17px inside the D-Pad visual square (hypot ~212.1px)
+        val result = ControlLayoutPresets.evaluateTouchPoints(
+            pointers = listOf((cx + 150f) to (cy - 150f)),
+            layout = layout,
+            containerWidth = width,
+            containerHeight = height
+        )
+        assertEquals(GbaInput.BUTTON_UP or GbaInput.BUTTON_RIGHT, result.activeHighGbaMask)
+        assertTrue(result.activeControlIds.contains(dpad.id))
+    }
+
+    @Test
+    fun controlTouchTrackerKeepsDpadLatchedPastHitRadiusAndPreventsControlBleed() {
+        val width = 1080f
+        val height = 2400f
+        val layout = ControlLayoutPresets.defaultProfile().portrait
+        val prepared = ControlLayoutPresets.prepareLayout(layout, width, height)
+        val dpad = layout.controls.first { it.type == VirtualControlType.DPAD }
+        val btnL = layout.controls.first { it.type == VirtualControlType.BUTTON_L }
+        val btnMenu = layout.controls.first { it.type == VirtualControlType.BUTTON_MENU }
+        val cx = dpad.centerX * width
+        val cy = dpad.centerY * height
+
+        val tracker = ControlTouchTracker()
+
+        // 1. Finger 1 touches down on D-Pad (right)
+        val down = tracker.evaluate(
+            pointers = listOf(TrackedPointer(id = 1L, x = cx + 80f, y = cy, isNewlyDown = true)),
+            prepared = prepared
+        )
+        assertEquals(GbaInput.BUTTON_RIGHT, down.activeHighGbaMask)
+        assertTrue(down.activeControlIds.contains(dpad.id))
+
+        // 2. Finger 1 slides far diagonally UP-RIGHT right over Menu button (well past hitRadius)
+        val farDiagonal = tracker.evaluate(
+            pointers = listOf(
+                TrackedPointer(
+                    id = 1L,
+                    x = btnMenu.centerX * width,
+                    y = btnMenu.centerY * height,
+                    isNewlyDown = false
+                )
+            ),
+            prepared = prepared
+        )
+        assertEquals(GbaInput.BUTTON_UP or GbaInput.BUTTON_RIGHT, farDiagonal.activeHighGbaMask)
+        assertTrue(farDiagonal.activeControlIds.contains(dpad.id))
+        assertFalse("Latched D-Pad finger must never trigger Menu on slide-over", farDiagonal.menuTriggered)
+        assertFalse("Latched D-Pad finger must never trigger L on slide-over", farDiagonal.activeControlIds.contains(btnL.id))
+
+        // 3. Finger 1 lifts -> D-Pad unlatches and returns 0
+        val up = tracker.evaluate(pointers = emptyList(), prepared = prepared)
+        assertEquals(0, up.activeHighGbaMask)
+        assertTrue(up.activeControlIds.isEmpty())
+    }
+
+    @Test
+    fun controlTouchTrackerIgnoresSecondFingerOnDpadToPreventOpposingCancel() {
+        val width = 1080f
+        val height = 2400f
+        val layout = ControlLayoutPresets.defaultProfile().portrait
+        val prepared = ControlLayoutPresets.prepareLayout(layout, width, height)
+        val dpad = layout.controls.first { it.type == VirtualControlType.DPAD }
+        val cx = dpad.centerX * width
+        val cy = dpad.centerY * height
+
+        val tracker = ControlTouchTracker()
+
+        // Finger 1 latches D-Pad pressing RIGHT
+        tracker.evaluate(
+            pointers = listOf(TrackedPointer(id = 1L, x = cx + 80f, y = cy, isNewlyDown = true)),
+            prepared = prepared
+        )
+
+        // Finger 2 accidentally touches LEFT side of D-Pad -> must NOT add LEFT or cancel RIGHT
+        val both = tracker.evaluate(
+            pointers = listOf(
+                TrackedPointer(id = 1L, x = cx + 80f, y = cy, isNewlyDown = false),
+                TrackedPointer(id = 2L, x = cx - 80f, y = cy, isNewlyDown = true)
+            ),
+            prepared = prepared
+        )
+        assertEquals(GbaInput.BUTTON_RIGHT, both.activeHighGbaMask)
+    }
+
+    @Test
+    fun controlTouchTrackerTriggersSpecialActionsOnlyOnFreshDownNotSlideIn() {
+        val width = 1000f
+        val height = 2000f
+        val layout = ControlLayoutPresets.defaultProfile().portrait
+        val prepared = ControlLayoutPresets.prepareLayout(layout, width, height)
+        val menu = layout.controls.first { it.type == VirtualControlType.BUTTON_MENU }
+        val ff = layout.controls.first { it.type == VirtualControlType.BUTTON_FAST_FORWARD }
+        val tracker = ControlTouchTracker()
+
+        // Slide-in (isNewlyDown = false) over Menu and Fast Forward must NOT trigger them
+        val slideOver = tracker.evaluate(
+            pointers = listOf(
+                TrackedPointer(id = 7L, x = menu.centerX * width, y = menu.centerY * height, isNewlyDown = false),
+                TrackedPointer(id = 8L, x = ff.centerX * width, y = ff.centerY * height, isNewlyDown = false)
+            ),
+            prepared = prepared
+        )
+        assertFalse(slideOver.menuTriggered)
+        assertFalse(slideOver.fastForwardTriggered)
+
+        // Fresh press (isNewlyDown = true) directly on Menu triggers it
+        val freshPress = tracker.evaluate(
+            pointers = listOf(
+                TrackedPointer(id = 9L, x = menu.centerX * width, y = menu.centerY * height, isNewlyDown = true)
+            ),
+            prepared = prepared
+        )
+        assertTrue(freshPress.menuTriggered)
+        assertTrue(freshPress.activeControlIds.contains(menu.id))
+    }
+
+    @Test
     fun evaluateTouchPointsSupportsMultiTouchDpadButtonAAndShoulder() {
         val width = 1080f
         val height = 2400f

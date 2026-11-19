@@ -5,8 +5,6 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.view.HapticFeedbackConstants
-import android.view.View
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -45,29 +43,8 @@ class HapticManager(
     private val lastClickNs = AtomicLong(0L)
 
     /**
-     * Feedback tátil rápido via View (sem Binder síncrono no fluxo de toque) com fallback em cache.
-     */
-    fun performButtonClick(view: View?, enabled: Boolean = true) {
-        if (!enabled) return
-        val now = System.nanoTime()
-        val prev = lastClickNs.get()
-        if (now - prev < CLICK_COOLDOWN_NS) return
-        if (!lastClickNs.compareAndSet(prev, now)) return
-
-        if (view != null) {
-            try {
-                if (view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)) {
-                    return
-                }
-            } catch (_: Exception) {
-                // Segue para fallback assíncrono
-            }
-        }
-        dispatchVibration(clickEffect, legacyDurationMs = 10L)
-    }
-
-    /**
      * Feedback tátil não-bloqueante para toque de botão comum (A, B, D-Pad, L, R).
+     * Sempre despachado em thread dedicada para nunca travar a UI thread com Binder IPC.
      */
     fun performButtonClick(enabled: Boolean = true) {
         if (!enabled || vibrator == null) return

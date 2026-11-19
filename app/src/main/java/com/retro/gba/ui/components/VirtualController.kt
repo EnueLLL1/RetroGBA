@@ -1,6 +1,5 @@
 package com.retro.gba.ui.components
 
-import android.view.MotionEvent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +10,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FastForward
@@ -20,6 +20,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,23 +28,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -53,10 +55,15 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.retro.gba.emulator.GbaInput
 import com.retro.gba.model.ControlLayoutPresets
 import com.retro.gba.model.ControlPlacement
+import com.retro.gba.model.ControlTouchTracker
 import com.retro.gba.model.OrientationLayoutConfig
+import com.retro.gba.model.TrackedPointer
 import com.retro.gba.model.VirtualControlType
 import com.retro.gba.ui.haptics.HapticManager
 import com.retro.gba.ui.theme.GbaBackground
@@ -66,28 +73,14 @@ import com.retro.gba.ui.theme.RetroGBATheme
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private val ALL_GBA_BITS = intArrayOf(
-    GbaInput.BUTTON_A,
-    GbaInput.BUTTON_B,
-    GbaInput.BUTTON_SELECT,
-    GbaInput.BUTTON_START,
-    GbaInput.BUTTON_RIGHT,
-    GbaInput.BUTTON_LEFT,
-    GbaInput.BUTTON_UP,
-    GbaInput.BUTTON_DOWN,
-    GbaInput.BUTTON_R,
-    GbaInput.BUTTON_L
-)
-
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun VirtualController(
     modifier: Modifier = Modifier,
     layoutConfig: OrientationLayoutConfig = ControlLayoutPresets.defaultProfile().portrait,
     opacity: Float = 0.65f,
     hapticEnabled: Boolean = true,
+    inputEnabled: Boolean = true,
     onButtonsMaskChanged: (Int) -> Unit = {},
-    onButtonStateChanged: ((Int, Boolean) -> Unit)? = null,
     onMenuClick: () -> Unit = {},
     onFastForwardToggle: () -> Unit = {},
     isFastForwardActive: Boolean = false,
@@ -95,18 +88,18 @@ fun VirtualController(
     onQuickLoad: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val view = LocalView.current
     val isInspection = LocalInspectionMode.current
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val hapticManager = remember(context, isInspection) {
         if (isInspection) null else HapticManager(context)
     }
+    val touchTracker = remember { ControlTouchTracker() }
 
-    val latestLayoutConfig by rememberUpdatedState(layoutConfig)
     val latestHapticEnabled by rememberUpdatedState(hapticEnabled)
+    val latestInputEnabled by rememberUpdatedState(inputEnabled)
     val latestOnButtonsMaskChanged by rememberUpdatedState(onButtonsMaskChanged)
-    val latestOnButtonStateChanged by rememberUpdatedState(onButtonStateChanged)
     val latestOnMenuClick by rememberUpdatedState(onMenuClick)
     val latestOnFastForwardToggle by rememberUpdatedState(onFastForwardToggle)
     val latestOnQuickSave by rememberUpdatedState(onQuickSave)
@@ -121,18 +114,35 @@ fun VirtualController(
     var prevQuickSaveDown by remember { mutableStateOf(false) }
     var prevQuickLoadDown by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            if (currentMask != 0) {
-                val oldMask = currentMask
-                currentMask = 0
-                latestOnButtonsMaskChanged(0)
-                latestOnButtonStateChanged?.let { cb ->
-                    for (bit in ALL_GBA_BITS) {
-                        if ((oldMask and bit) != 0) cb(bit, false)
-                    }
-                }
+    fun resetTouchState() {
+        touchTracker.reset()
+        activeControlIds = emptySet()
+        prevMenuDown = false
+        prevFastForwardDown = false
+        prevQuickSaveDown = false
+        prevQuickLoadDown = false
+        if (currentMask != 0) {
+            currentMask = 0
+            latestOnButtonsMaskChanged(0)
+        }
+    }
+
+    LaunchedEffect(inputEnabled) {
+        if (!inputEnabled) {
+            resetTouchState()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                resetTouchState()
             }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            resetTouchState()
         }
     }
 
@@ -145,123 +155,134 @@ fun VirtualController(
     ) {
         val widthPx = if (containerSize.width > 0) containerSize.width.toFloat() else with(density) { maxWidth.toPx() }
         val heightPx = if (containerSize.height > 0) containerSize.height.toFloat() else with(density) { maxHeight.toPx() }
-        val latestWidthPx by rememberUpdatedState(widthPx)
-        val latestHeightPx by rememberUpdatedState(heightPx)
+        val preparedLayout = remember(layoutConfig, widthPx, heightPx) {
+            ControlLayoutPresets.prepareLayout(layoutConfig, widthPx, heightPx)
+        }
+        val latestPreparedLayout by rememberUpdatedState(preparedLayout)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInteropFilter { event ->
-                    val wPx = latestWidthPx
-                    val hPx = latestHeightPx
-                    if (wPx <= 0f || hPx <= 0f) return@pointerInteropFilter false
+                .pointerInput(Unit) {
+                    val pointerBuffer = ArrayList<TrackedPointer>(4)
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (!latestInputEnabled) continue
 
-                    val actionMasked = event.actionMasked
-                    val actionIndex = event.actionIndex
+                                val prepared = latestPreparedLayout
+                                if (prepared.containerWidth <= 0f || prepared.containerHeight <= 0f) continue
 
-                    val pointers: List<Pair<Float, Float>> = when (actionMasked) {
-                        MotionEvent.ACTION_CANCEL -> emptyList()
-                        MotionEvent.ACTION_UP,
-                        MotionEvent.ACTION_POINTER_UP -> {
-                            buildList(event.pointerCount) {
-                                for (i in 0 until event.pointerCount) {
-                                    if (i != actionIndex) {
-                                        add(event.getX(i) to event.getY(i))
+                                pointerBuffer.clear()
+                                val changes = event.changes
+                                for (i in 0 until changes.size) {
+                                    val change = changes[i]
+                                    if (change.pressed) {
+                                        pointerBuffer.add(
+                                            TrackedPointer(
+                                                id = change.id.value,
+                                                x = change.position.x,
+                                                y = change.position.y,
+                                                isNewlyDown = change.changedToDownIgnoreConsumed()
+                                            )
+                                        )
+                                    }
+                                    change.consume()
+                                }
+
+                                val eval = touchTracker.evaluate(pointerBuffer, prepared)
+                                activeControlIds = eval.activeControlIds
+
+                                val newMask = eval.activeHighGbaMask
+                                val oldMask = currentMask
+                                if (newMask != oldMask) {
+                                    val newlyPressedNonDpad =
+                                        (newMask and oldMask.inv()) and ControlLayoutPresets.DPAD_DIRECTION_MASK.inv()
+                                    val dpadPressedFromNeutral =
+                                        (oldMask and ControlLayoutPresets.DPAD_DIRECTION_MASK) == 0 &&
+                                            (newMask and ControlLayoutPresets.DPAD_DIRECTION_MASK) != 0
+                                    currentMask = newMask
+                                    latestOnButtonsMaskChanged(newMask)
+                                    if (newlyPressedNonDpad != 0 || dpadPressedFromNeutral) {
+                                        hapticManager?.performButtonClick(latestHapticEnabled)
                                     }
                                 }
-                            }
-                        }
-                        MotionEvent.ACTION_DOWN,
-                        MotionEvent.ACTION_POINTER_DOWN,
-                        MotionEvent.ACTION_MOVE -> {
-                            buildList(event.pointerCount) {
-                                for (i in 0 until event.pointerCount) {
-                                    add(event.getX(i) to event.getY(i))
+
+                                if (eval.menuTriggered && !prevMenuDown) {
+                                    hapticManager?.performButtonClick(latestHapticEnabled)
+                                    latestOnMenuClick()
                                 }
-                            }
-                        }
-                        else -> return@pointerInteropFilter false
-                    }
+                                prevMenuDown = eval.menuTriggered
 
-                    val eval = ControlLayoutPresets.evaluateTouchPoints(
-                        pointers = pointers,
-                        layout = latestLayoutConfig,
-                        containerWidth = wPx,
-                        containerHeight = hPx
-                    )
-
-                    activeControlIds = eval.activeControlIds
-
-                    val newMask = eval.activeHighGbaMask
-                    val changedBits = newMask xor currentMask
-                    if (changedBits != 0) {
-                        val newlyPressedBits = newMask and currentMask.inv()
-                        currentMask = newMask
-                        latestOnButtonsMaskChanged(newMask)
-                        latestOnButtonStateChanged?.let { cb ->
-                            for (bit in ALL_GBA_BITS) {
-                                if ((changedBits and bit) != 0) {
-                                    cb(bit, (newMask and bit) != 0)
+                                if (eval.fastForwardTriggered && !prevFastForwardDown) {
+                                    hapticManager?.performTurboToggle(latestHapticEnabled)
+                                    latestOnFastForwardToggle()
                                 }
+                                prevFastForwardDown = eval.fastForwardTriggered
+
+                                if (eval.quickSaveTriggered && !prevQuickSaveDown) {
+                                    hapticManager?.performButtonClick(latestHapticEnabled)
+                                    latestOnQuickSave()
+                                }
+                                prevQuickSaveDown = eval.quickSaveTriggered
+
+                                if (eval.quickLoadTriggered && !prevQuickLoadDown) {
+                                    hapticManager?.performButtonClick(latestHapticEnabled)
+                                    latestOnQuickLoad()
+                                }
+                                prevQuickLoadDown = eval.quickLoadTriggered
                             }
                         }
-                        if (newlyPressedBits != 0) {
-                            hapticManager?.performButtonClick(view, latestHapticEnabled)
-                        }
+                    } finally {
+                        resetTouchState()
                     }
-
-                    if (eval.menuTriggered && !prevMenuDown) {
-                        hapticManager?.performButtonClick(view, latestHapticEnabled)
-                        latestOnMenuClick()
-                    }
-                    prevMenuDown = eval.menuTriggered
-
-                    if (eval.fastForwardTriggered && !prevFastForwardDown) {
-                        hapticManager?.performTurboToggle(latestHapticEnabled)
-                        latestOnFastForwardToggle()
-                    }
-                    prevFastForwardDown = eval.fastForwardTriggered
-
-                    if (eval.quickSaveTriggered && !prevQuickSaveDown) {
-                        hapticManager?.performButtonClick(view, latestHapticEnabled)
-                        latestOnQuickSave()
-                    }
-                    prevQuickSaveDown = eval.quickSaveTriggered
-
-                    if (eval.quickLoadTriggered && !prevQuickLoadDown) {
-                        hapticManager?.performButtonClick(view, latestHapticEnabled)
-                        latestOnQuickLoad()
-                    }
-                    prevQuickLoadDown = eval.quickLoadTriggered
-
-                    true
                 }
                 .alpha(safeOpacity)
         ) {
-            for (rawPlacement in layoutConfig.controls) {
-                val placement = rawPlacement.clamped()
-                if (!placement.visible) continue
-
-                val sizePx = ControlLayoutPresets.computeControlSize(
-                    type = placement.type,
-                    scale = placement.scale,
-                    containerWidth = widthPx,
-                    containerHeight = heightPx
-                )
-                val widthDp = with(density) { sizePx.width.toDp() }
-                val heightDp = with(density) { sizePx.height.toDp() }
-                val leftPx = (placement.centerX * widthPx - sizePx.width * 0.5f).roundToInt()
-                val topPx = (placement.centerY * heightPx - sizePx.height * 0.5f).roundToInt()
+            val dpadMaskOnly = currentMask and ControlLayoutPresets.DPAD_DIRECTION_MASK
+            for (resolved in preparedLayout.controls) {
+                val placement = resolved.placement
+                val widthDp = with(density) { resolved.width.toDp() }
+                val heightDp = with(density) { resolved.height.toDp() }
+                val leftPx = (resolved.cx - resolved.width * 0.5f).roundToInt()
+                val topPx = (resolved.cy - resolved.height * 0.5f).roundToInt()
                 val isPressed = placement.id in activeControlIds
+
+                val controlModifier = when (placement.type) {
+                    VirtualControlType.DPAD -> {
+                        val hitPadPx = (resolved.hitRadius - resolved.visualRadius).coerceAtLeast(0f)
+                        val dpadExclusion = remember(hitPadPx) {
+                            { coords: LayoutCoordinates ->
+                                Rect(
+                                    left = -hitPadPx,
+                                    top = -hitPadPx,
+                                    right = coords.size.width + hitPadPx,
+                                    bottom = coords.size.height + hitPadPx
+                                )
+                            }
+                        }
+                        Modifier
+                            .offset { IntOffset(leftPx, topPx) }
+                            .systemGestureExclusion(dpadExclusion)
+                    }
+                    VirtualControlType.BUTTON_A,
+                    VirtualControlType.BUTTON_B -> {
+                        Modifier
+                            .offset { IntOffset(leftPx, topPx) }
+                            .systemGestureExclusion()
+                    }
+                    else -> Modifier.offset { IntOffset(leftPx, topPx) }
+                }
 
                 VirtualControlVisual(
                     placement = placement,
                     widthDp = widthDp,
                     heightDp = heightDp,
                     isPressed = isPressed,
-                    activeGbaMask = currentMask,
+                    activeGbaMask = if (placement.type == VirtualControlType.DPAD) dpadMaskOnly else 0,
                     isFastForwardActive = isFastForwardActive,
-                    modifier = Modifier.offset { IntOffset(leftPx, topPx) }
+                    modifier = controlModifier
                 )
             }
         }

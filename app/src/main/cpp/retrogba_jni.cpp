@@ -150,8 +150,8 @@ static void ensureRcInitialized() {
 
 // Cópia em memória da ROM carregada
 static std::vector<uint8_t> s_romData;
-// Guarda máscara active-low do hardware GBA (0x03FF = todos os botões soltos)
-static std::atomic<uint16_t> s_currentButtons{0x03FFu};
+// Guarda máscara active-high (1 = pressionado, 0x0000 = todos soltos), padrão nativo do mCore::setKeys
+static std::atomic<uint16_t> s_currentButtons{0x0000u};
 static bool s_isLoaded = false;
 static std::string s_activeRichPresenceScript;
 
@@ -197,7 +197,7 @@ Java_com_retro_gba_emulator_NativeGbaEngine_nativeInit(JNIEnv * /* env */,
   configureAudio();
 
   std::memset(s_framebuffer, 0, sizeof(s_framebuffer));
-  s_currentButtons.store(0x03FFu, std::memory_order_relaxed);
+  s_currentButtons.store(0x0000u, std::memory_order_relaxed);
   s_isLoaded = false;
   s_activeRichPresenceScript.clear();
 
@@ -289,7 +289,7 @@ Java_com_retro_gba_emulator_NativeGbaEngine_nativeLoadRom(JNIEnv *env,
 
   s_core->reset(s_core);
   configureAudio();
-  s_currentButtons.store(0x03FFu, std::memory_order_relaxed);
+  s_currentButtons.store(0x0000u, std::memory_order_relaxed);
   s_isLoaded = true;
 
   // Inicialização determinística do rcheevos mesmo sem chamada prévia de
@@ -318,10 +318,8 @@ Java_com_retro_gba_emulator_NativeGbaEngine_nativeRunFrame(JNIEnv * /* env */,
   if (s_core == nullptr || !s_isLoaded)
     return;
 
-  // 1. Atualiza o estado dos botões antes do ciclo de frame da CPU.
-  // s_currentButtons guarda active-low (0x03FF = tudo solto); mGBA exige active-high em setKeys().
-  uint16_t activeLow = s_currentButtons.load(std::memory_order_relaxed);
-  uint16_t activeHigh = static_cast<uint16_t>((0x03FFu ^ activeLow) & 0x03FFu);
+  // 1. Atualiza o estado dos botões antes do ciclo de frame da CPU (active-high, padrão nativo de mCore::setKeys).
+  uint16_t activeHigh = s_currentButtons.load(std::memory_order_relaxed) & 0x03FFu;
   s_core->setKeys(s_core, activeHigh);
 
   // 2. Executa as instruções da CPU ARM7TDMI, rasterização PPU e síntese APU
@@ -844,7 +842,7 @@ Java_com_retro_gba_emulator_NativeGbaEngine_nativeDestroy(JNIEnv *env,
 
   s_romData.clear();
   s_romData.shrink_to_fit();
-  s_currentButtons.store(0x03FFu, std::memory_order_relaxed);
+  s_currentButtons.store(0x0000u, std::memory_order_relaxed);
   s_activeRichPresenceScript.clear();
   s_isLoaded = false;
   LOGI("RetroGba: Núcleo mGBA, cheats e rcheevos destruídos com sucesso.");

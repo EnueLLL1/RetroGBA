@@ -312,7 +312,7 @@ class EmulatorViewModelTest {
         assertEquals(GbaInput.BUTTON_L or GbaInput.BUTTON_RIGHT, fakeEngine.lastActiveHighMask)
 
         // Reaplicar toque B + soltar eixo analógico mantém B e L
-        viewModel.onButtonStateChanged(GbaInput.BUTTON_B, true)
+        viewModel.setTouchButtonsMask(GbaInput.BUTTON_B)
         viewModel.onPhysicalAxisEvent(0)
         assertEquals(GbaInput.BUTTON_B or GbaInput.BUTTON_L, fakeEngine.lastActiveHighMask)
 
@@ -324,6 +324,36 @@ class EmulatorViewModelTest {
         viewModel.clearAllInputs()
         assertEquals(GbaInput.ALL_RELEASED_ACTIVE_HIGH, fakeEngine.lastActiveHighMask)
         assertTrue(fakeEngine.resetAllButtonsCalls >= 1)
+    }
+
+    @Test
+    fun setOverlayModalOpenClearsBothTouchAndPhysicalInputs() {
+        val viewModel = createViewModel()
+
+        viewModel.setTouchButtonsMask(GbaInput.BUTTON_A or GbaInput.BUTTON_RIGHT)
+        viewModel.onPhysicalButtonEvent(GbaInput.BUTTON_L, true)
+        assertEquals(
+            GbaInput.BUTTON_A or GbaInput.BUTTON_RIGHT or GbaInput.BUTTON_L,
+            fakeEngine.lastActiveHighMask
+        )
+
+        viewModel.setOverlayModalOpen(true)
+        assertEquals(GbaInput.ALL_RELEASED_ACTIVE_HIGH, fakeEngine.lastActiveHighMask)
+    }
+
+    @Test
+    fun syncCombinedButtonsMaskResolvesOpposingDirectionsInFavorOfLatestSource() {
+        val viewModel = createViewModel()
+
+        // Physical gamepad holds LEFT, then touch presses RIGHT -> RIGHT wins (not LEFT|RIGHT)
+        viewModel.onPhysicalAxisEvent(GbaInput.BUTTON_LEFT)
+        viewModel.setTouchButtonsMask(GbaInput.BUTTON_RIGHT)
+        assertEquals(GbaInput.BUTTON_RIGHT, fakeEngine.lastActiveHighMask)
+
+        // Physical gamepad then pushes UP while touch holds DOWN -> UP wins (not UP|DOWN)
+        viewModel.setTouchButtonsMask(GbaInput.BUTTON_DOWN)
+        viewModel.onPhysicalAxisEvent(GbaInput.BUTTON_UP)
+        assertEquals(GbaInput.BUTTON_UP, fakeEngine.lastActiveHighMask)
     }
 
     @Test
@@ -577,5 +607,34 @@ class EmulatorViewModelTest {
         assertEquals(GbaInput.BUTTON_START, MainActivity.mapKeyCodeToGbaButton(android.view.KeyEvent.KEYCODE_ENTER))
         assertEquals(GbaInput.BUTTON_SELECT, MainActivity.mapKeyCodeToGbaButton(android.view.KeyEvent.KEYCODE_SHIFT_LEFT))
         assertEquals(GbaInput.BUTTON_UP, MainActivity.mapKeyCodeToGbaButton(android.view.KeyEvent.KEYCODE_DPAD_UP))
+    }
+
+    @Test
+    fun mainActivityExtractAxisButtonsMaskHandlesRadialDiagonalsAndHatPriority() {
+        // 45° diagonal at 45% tilt (0.318, -0.318): axial deadzone 0.35 previously killed this!
+        assertEquals(
+            GbaInput.BUTTON_UP or GbaInput.BUTTON_RIGHT,
+            MainActivity.extractAxisButtonsMask(hatX = 0f, hatY = 0f, axisX = 0.318f, axisY = -0.318f)
+        )
+        // 45° diagonal at 49% tilt (0.346, 0.346)
+        assertEquals(
+            GbaInput.BUTTON_DOWN or GbaInput.BUTTON_RIGHT,
+            MainActivity.extractAxisButtonsMask(hatX = 0f, hatY = 0f, axisX = 0.346f, axisY = 0.346f)
+        )
+        // Small analog drift inside radial deadzone returns 0
+        assertEquals(
+            0,
+            MainActivity.extractAxisButtonsMask(hatX = 0f, hatY = 0f, axisX = 0.15f, axisY = 0.15f)
+        )
+        // HAT overrides analog stick cleanly (no stick drift bleed into HAT direction)
+        assertEquals(
+            GbaInput.BUTTON_LEFT,
+            MainActivity.extractAxisButtonsMask(hatX = -1f, hatY = 0f, axisX = 0.4f, axisY = 0.4f)
+        )
+        // HAT diagonal works directly
+        assertEquals(
+            GbaInput.BUTTON_UP or GbaInput.BUTTON_LEFT,
+            MainActivity.extractAxisButtonsMask(hatX = -1f, hatY = -1f, axisX = 0f, axisY = 0f)
+        )
     }
 }
