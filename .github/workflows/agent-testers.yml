@@ -1,0 +1,148 @@
+name: Mobile Agent Testers (Gemini Free Tier)
+
+on:
+  workflow_dispatch:
+    inputs:
+      personas:
+        description: "Personas separadas por vírgula ou 'all' (casual, acessibilidade, controle_gamer, caos)"
+        required: true
+        default: "casual,acessibilidade"
+      max_steps:
+        description: "Máximo de passos por persona (10-15 recomendado no Gemini Free Tier)"
+        required: true
+        default: "12"
+      model:
+        description: "Modelo Gemini"
+        required: true
+        default: "gemini-2.5-flash"
+      step_delay:
+        description: "Pausa em segundos entre passos (evita rate limit RPM no Free Tier)"
+        required: true
+        default: "7"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    outputs:
+      persona_matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Checkout RetroGBA com submódulos (mGBA + rcheevos)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolver lista de personas
+        id: resolve
+        shell: python3 {0}
+        env:
+          INPUT_PERSONAS: ${{ inputs.personas }}
+        run: |
+          import json, os
+          all_personas = list(json.load(open("scripts/agent-testers/personas.json", encoding="utf-8")).keys())
+          raw = os.environ["INPUT_PERSONAS"].strip()
+          selected = all_personas if raw.lower() == "all" else [p.strip() for p in raw.split(",") if p.strip() in all_personas]
+          if not selected:
+              raise SystemExit(f"Nenhuma persona válida em: {raw}. Disponíveis: {all_personas}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(selected)}\n")
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Garantir NDK 27 e CMake 3.22.1
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar APK Debug
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publicar APK Debug para os emuladores
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrogba-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
+
+  test-personas:
+    needs: build-apk
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # Limite de 2 em paralelo para respeitar o RPM gratuito do Gemini AI Studio
+      max-parallel: 2
+      matrix:
+        persona: ${{ fromJson(needs.build-apk.outputs.persona_matrix) }}
+    steps:
+      - name: Checkout scripts de teste
+        uses: actions/checkout@v4
+
+      - name: Baixar APK Debug
+        uses: actions/download-artifact@v4
+        with:
+          name: retrogba-debug-apk
+          path: apk
+
+      - name: Rodar Emulador Android + Agente Gemini (${{ matrix.persona }})
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            adb install -r apk/app-debug.apk
+            python3 scripts/agent-testers/run_tester.py \
+              --persona "${{ matrix.persona }}" \
+              --app-id com.retro.gba \
+              --model "${{ inputs.model }}" \
+              --max-steps "${{ inputs.max_steps }}" \
+              --step-delay "${{ inputs.step_delay }}" \
+              --push-test-rom \
+              --output "results/${{ matrix.persona }}"
+
+      - name: Publicar screenshots, logs e relatório (${{ matrix.persona }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.persona }}
+          path: results/${{ matrix.persona }}
+          retention-days: 14
+
+  summarize:
+    needs: test-personas
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar todos os relatórios
+        uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: all-reports
+          merge-multiple: false
+
+      - name: Consolidar resumo no GitHub Actions Summary
+        run: |
+          {
+            echo "# Resumo — Mobile Agent Testers (RetroGBA)"
+            echo ""
+            for report in all-reports/*/report.md; do
+              if [ -f "$report" ]; then
+                cat "$report"
+                echo ""
+                echo "---"
+                echo ""
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

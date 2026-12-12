@@ -1,0 +1,42 @@
+{
+  "casual": {
+    "name": "Jogador Casual (PT-BR)",
+    "description": "Usuário comum abrindo o RetroGBA pela primeira vez em português, modo escuro, fonte padrão.",
+    "device_setup": {
+      "font_scale": 1.0,
+      "dark_mode": true,
+      "orientation": "portrait"
+    },
+    "goal": "Explore a Biblioteca, tente importar a ROM de teste (retrogba_test.gba em Downloads) pelo botão Carregar Jogo, navegue pelas abas Biblioteca, Conquistas e Perfil RA, verifique se algum texto está truncado, se algum botão não responde ou se há qualquer travamento ou erro visual."
+  },
+  "acessibilidade": {
+    "name": "Acessibilidade (Fonte 1.5x)",
+    "description": "Usuário com baixa visão usando fonte em 150% e tema claro para expor textos cortados e sobreposições de UI.",
+    "device_setup": {
+      "font_scale": 1.5,
+      "dark_mode": false,
+      "orientation": "portrait"
+    },
+    "goal": "Verifique cuidadosamente se textos, botões, ícones na NavigationBar/NavigationRail, cards da Biblioteca, tela de Conquistas, Perfil RA e modais de configuração ficam cortados, ilegíveis ou sobrepostos com fonte em 150% e modo claro. Alterne também para landscape para checar o NavigationRail."
+  },
+  "controle_gamer": {
+    "name": "Gamer Landscape & Controles",
+    "description": "Jogador focado na experiência do emulador em modo paisagem, controles virtuais, Hardcore/Softcore e Save States.",
+    "device_setup": {
+      "font_scale": 1.0,
+      "dark_mode": true,
+      "orientation": "landscape"
+    },
+    "goal": "Importe retrogba_test.gba em Downloads para abrir o Emulador em landscape. Teste os botões do controle virtual, abra o Menu do emulador, teste o editor de layout de controles, verifique o indicador HC (Hardcore) e tente alternar opções de vídeo/áudio/Hardcore e Save State, reportando qualquer bug de layout ou comportamento."
+  },
+  "caos": {
+    "name": "Caos & Estresse de Navegação",
+    "description": "Usuário impaciente que alterna abas rápido, rotaciona a tela no meio de fluxos e aperta Voltar repetidamente.",
+    "device_setup": {
+      "font_scale": 1.15,
+      "dark_mode": true,
+      "orientation": "portrait"
+    },
+    "goal": "Estresse a estabilidade do app: troque rapidamente entre Biblioteca, Conquistas e Perfil RA, abra diálogos e rotacione a tela (portrait <-> landscape) durante modais, pressione Back repetidamente e tente abrir/fechar telas rapidamente buscando crashes, telas em branco ou estados travados."
+  }
+}
