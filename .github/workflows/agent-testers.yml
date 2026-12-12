@@ -90,17 +90,25 @@ jobs:
           name: retrogba-debug-apk
           path: apk
 
+      - name: Habilitar permissões KVM no runner Linux
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
       - name: Rodar Emulador Android + Agente Gemini (${{ matrix.persona }})
         uses: reactivecircus/android-emulator-runner@v2
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         with:
-          api-level: 34
+          api-level: 33
           target: google_apis
           arch: x86_64
-          profile: pixel_6
+          ram-size: 3072M
           disable-animations: true
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          emulator-boot-timeout: 300
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             adb install -r apk/app-debug.apk
             python3 scripts/agent-testers/run_tester.py \
